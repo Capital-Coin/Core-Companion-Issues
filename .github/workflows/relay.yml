@@ -1,0 +1,85 @@
+name: Deliver Core Companion reports
+on:
+  schedule:
+    - cron: '3-58/5 * * * *'
+  workflow_dispatch:
+permissions:
+  issues: write
+concurrency:
+  group: core-companion-reports
+  cancel-in-progress: false
+jobs:
+  deliver:
+    if: github.repository == 'Capital-Coin/Core-Companion-Issues' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Post validated reports
+        env:
+          GH_TOKEN: ${{ github.token }}
+          READER_KEY: ${{ secrets.CC_REPORT_READER }}
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          """Run only on the issue tracker's trusted default branch. No source checkout."""
+          import json
+          import os
+          import re
+          import time
+          import urllib.request
+
+          TRACKER = 'https://api.github.com/repos/Capital-Coin/Core-Companion-Issues/issues'
+          RELAY = 'https://core-companion-reports.capital-coin-mods.workers.dev/internal/'
+
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+
+          def request(url, data=None):
+              key = 'READER_KEY' if url.startswith(RELAY) else 'GH_TOKEN'
+              req = urllib.request.Request(
+                  url, None if data is None else json.dumps(data).encode(),
+                  headers={'Authorization': 'Bearer ' + os.environ[key],
+                           'Content-Type': 'application/json',
+                           'User-Agent': 'Core-Companion-Issue-Bridge/1'})
+              with urllib.request.build_opener(NoRedirect).open(req, timeout=16) as response:
+                  if response.status == 204:
+                      return None
+                  return json.load(response)
+
+
+          def deliver():
+              items = request(RELAY + 'poll', {})['items']
+              if not isinstance(items, list) or len(items) > 5:
+                  raise ValueError('Unexpected batch')
+              if not items:
+                  print('Queue connected. No reports waiting.')
+                  return
+
+              # Recover a successful issue creation followed by a lost network acknowledgement.
+              recent = request(TRACKER + '?state=all&sort=created&direction=desc&creator=github-actions%5Bbot%5D&per_page=100')
+              for item in items:
+                  ident, title, body = item['id'], item['title'], item['body']
+                  if (not re.fullmatch(r'[0-9a-f-]{36}', ident)
+                          or not re.fullmatch(r'[\w .()\[\]-]{1,140}', title, re.ASCII)
+                          or not body.startswith('Submitted through the automated, account-free Core Companion relay.')
+                          or len(body) > 2200 or any(c in body for c in ('@', '<', '>', '://', '!['))):
+                      raise ValueError('Unexpected ticket format')
+                  marker = '<!-- cc-report-' + ident + ' -->'
+                  found = next((row for row in recent if row.get('user', {}).get('login') == 'github-actions[bot]'
+                                and marker in (row.get('body') or '') and 'pull_request' not in row), None)
+                  if found is None:
+                      found = request(TRACKER, {'title': title, 'body': body + '\n\n' + marker})
+                  number = found['number']
+                  if not isinstance(number, int) or number < 1:
+                      raise ValueError('Issue creation was not confirmed')
+                  request(RELAY + 'ack', {'id': ident, 'number': number})
+                  print('Confirmed issue #%d' % number)
+                  time.sleep(1)
+
+
+          if __name__ == '__main__':
+              deliver()
+          PY
